@@ -53,3 +53,8 @@ android/.cxx/
 
 .build/
 .swiftpm/
+
+jniLibs/
+
+# Agent guidance
+CLAUDE.md
