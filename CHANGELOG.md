@@ -1,3 +1,9 @@
+## 0.2.4-beta.1
+
+- Updated Android Gradle and Kotlin build tooling(KGP).
+- Updated `flutter_onnxruntime` to 1.9.0.
+- Improved package publishing configuration and removed obsolete Android native libraries.
+
 ## 0.2.3-beta.1
 
 - Support SwiftPM
