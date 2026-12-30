@@ -4,14 +4,10 @@ output: 'lib/src/ffi_bindings_generated.dart'
 headers:
   entry-points:
     - 'android/src/cpp/mask_processor.h'
-    - 'android/src/cpp/simd_optimizations.h'
-    - 'ios/Classes/mask_processor.h'
-    - 'ios/Classes/simd_optimizations.h'
+    - 'ios/flutter_sticker_maker/Sources/flutter_sticker_maker_c/include/flutter_sticker_maker_c/mask_processor.h'
   include-directives:
     - 'android/src/cpp/mask_processor.h'
-    - 'android/src/cpp/simd_optimizations.h'
-    - 'ios/Classes/mask_processor.h'
-    - 'ios/Classes/simd_optimizations.h'
+    - 'ios/flutter_sticker_maker/Sources/flutter_sticker_maker_c/include/flutter_sticker_maker_c/mask_processor.h'
 
 preamble: |
   // Generated FFI bindings for native mask processing
@@ -26,19 +22,21 @@ comments:
 structs:
   include:
     - RGBColor
-  
+
 enums:
   include:
     - MaskProcessorResult
 
 functions:
   include:
+    - process_sticker_native
+    - process_sticker_optimized
     - apply_sticker_mask_native
-    - apply_sticker_mask_optimized
     - smooth_mask_native
     - smooth_mask_optimized
     - expand_mask_native
+    - expand_mask_optimized
 
 compiler-opts:
   - '-Iandroid/src/cpp'
-  - '-Iios/Classes'
+  - '-Iios/flutter_sticker_maker/Sources/flutter_sticker_maker_c/include/flutter_sticker_maker_c'

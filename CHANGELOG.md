@@ -1,3 +1,26 @@
+## 0.2.4-beta.2
+
+- Reworked border generation around an exact Euclidean distance transform: border expansion is now O(pixels) regardless of `borderWidth` and produces a circular, anti-aliased border on every platform.
+- Fused mask smoothing, border expansion and compositing into a single native call (`process_sticker_optimized`) with float masks and reused FFI buffers; removed the unimplemented SIMD stub layer.
+- Compositing now uses premultiplied source-over alpha, matching the PNG pixel format and the iOS output.
+- Added the `MaskOps` pure-Dart fallback with matching math and unit tests.
+- Bounded mask cache by total bytes and enforced `StickerDefaults.maxImageSize` when decoding input images.
+- Disposed ONNX output tensors and intermediate `ui.Image` instances.
+- iOS 17+ native path now shares a single `CIContext` and no longer marks Vision mask generation as background processing.
+- Fixed a native mask buffer allocation size that could crash with SIGSEGV on device.
+- Updated `flutter_onnxruntime` to 1.10.0, fixing clean iOS/macOS SwiftPM builds that failed to resolve the removed `onnxruntime_extensions` binary artifact.
+- Documented that the local checkout folder must be named `flutter_sticker_maker` for the example's SwiftPM path dependency to resolve under current Xcode.
+
+## 0.2.4-beta.1
+
+- Updated Android Gradle and Kotlin build tooling(KGP).
+- Updated `flutter_onnxruntime` to 1.9.0.
+- Improved package publishing configuration and removed obsolete Android native libraries.
+
+## 0.2.3-beta.1
+
+- Support SwiftPM
+
 ## 0.2.2
 
 - Added corner flight overlay style for stickers

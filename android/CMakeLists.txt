@@ -10,12 +10,9 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
 set(CMAKE_C_FLAGS_DEBUG "-O0 -g")
 
-# Platform-specific optimizations
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_definitions(-D__ARM_NEON)
-elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+# Enable NEON for 32-bit ARM so the compiler can auto-vectorize the hot loops.
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfpu=neon")
-    add_definitions(-D__ARM_NEON)
 endif()
 
 # Include directories
@@ -26,7 +23,6 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/cpp)
 # Source files
 set(NATIVE_SOURCES
     src/cpp/mask_processor.c
-    src/cpp/simd_optimizations.c
 )
 
 # Create shared library

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:flutter_sticker_maker/src/constants.dart';
+import 'package:flutter_sticker_maker/src/mask_ops.dart';
 import 'package:flutter_sticker_maker/src/native_mask_processor.dart';
 import 'dart:ui' as ui;
 import 'dart:developer' as dev;
@@ -26,10 +27,8 @@ class _MemoryPool {
     final size = buffer.length;
     final pool = _pools.putIfAbsent(size, () => <Uint8List>[]);
     if (pool.length < _maxPoolSize) {
-      // Properly clear buffer contents
-      for (int i = 0; i < buffer.length; i++) {
-        buffer[i] = 0;
-      }
+      // The compositing pass overwrites every channel of every pixel, so a
+      // pooled buffer does not need to be cleared before it is reused.
       pool.add(buffer);
     }
   }
@@ -41,9 +40,11 @@ class _MemoryPool {
 
 /// Cache for processed masks and resized images
 class _ProcessingCache {
-  static final Map<String, List<double>> _maskCache = {};
+  static final Map<String, Float32List> _maskCache = {};
   static final Map<String, ui.Image> _imageCache = {};
   static const int _maxCacheSize = 10;
+  static const int _maxMaskCacheBytes = 64 * 1024 * 1024;
+  static int _maskCacheBytes = 0;
 
   static String _generateKey(Uint8List data, int width, int height) {
     const int fnvOffset = 0x811C9DC5;
@@ -67,13 +68,29 @@ class _ProcessingCache {
     return '${width}x${height}_${hash.toRadixString(16)}';
   }
 
-  static List<double>? getMask(String key) => _maskCache[key];
+  static Float32List? getMask(String key) => _maskCache[key];
 
-  static void putMask(String key, List<double> mask) {
-    if (_maskCache.length >= _maxCacheSize) {
-      _maskCache.remove(_maskCache.keys.first);
+  static void putMask(String key, Float32List mask) {
+    final maskBytes = mask.lengthInBytes;
+    if (maskBytes > _maxMaskCacheBytes) {
+      // Too large to cache - avoid pinning a full-resolution mask in memory.
+      return;
+    }
+    final existing = _maskCache.remove(key);
+    if (existing != null) {
+      _maskCacheBytes -= existing.lengthInBytes;
+    }
+    while (_maskCache.isNotEmpty &&
+        (_maskCache.length >= _maxCacheSize ||
+            _maskCacheBytes + maskBytes > _maxMaskCacheBytes)) {
+      final oldKey = _maskCache.keys.first;
+      final oldMask = _maskCache.remove(oldKey);
+      if (oldMask != null) {
+        _maskCacheBytes -= oldMask.lengthInBytes;
+      }
     }
     _maskCache[key] = mask;
+    _maskCacheBytes += maskBytes;
   }
 
   static ui.Image? getImage(String key) => _imageCache[key];
@@ -91,6 +108,7 @@ class _ProcessingCache {
     _imageCache.values.forEach((image) => image.dispose());
     _maskCache.clear();
     _imageCache.clear();
+    _maskCacheBytes = 0;
   }
 }
 
@@ -99,8 +117,9 @@ class OnnxStickerProcessor {
   static OrtSession? _session;
   static bool _isInitialized = false;
   static bool _isInitializing = false;
-  // Clear the float buffer pool completely for each new image
-  static final Map<int, Float32List> _floatBufferPool = {};
+
+  /// Box-blur kernel used to soften the raw mask before thresholding.
+  static const int _smoothKernelSize = 3;
 
   // Pre-computed constants for better performance
   static const mean = [0.485, 0.456, 0.406];
@@ -189,21 +208,50 @@ class OnnxStickerProcessor {
   }
 
   static Future<PixelImage?> getPixelsFromImage(Uint8List imageBytes) async {
-    // Decode the input image
-    final codec = await ui.instantiateImageCodec(imageBytes);
-    final frame = await codec.getNextFrame();
-    final image = frame.image;
+    // Decode the input image, downscaling when it exceeds the recommended
+    // maximum size so the full-resolution mask stages stay bounded.
+    final buffer = await ui.ImmutableBuffer.fromUint8List(imageBytes);
+    final descriptor = await ui.ImageDescriptor.encoded(buffer);
+    try {
+      final maxDimension = math.max(descriptor.width, descriptor.height);
+      int targetWidth = descriptor.width;
+      int targetHeight = descriptor.height;
+      if (maxDimension > StickerDefaults.maxImageSize) {
+        final scale = StickerDefaults.maxImageSize / maxDimension;
+        targetWidth = math.max(1, (descriptor.width * scale).round());
+        targetHeight = math.max(1, (descriptor.height * scale).round());
+      }
 
-    // Convert to bytes for processing
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      final codec = await descriptor.instantiateCodec(
+        targetWidth: targetWidth,
+        targetHeight: targetHeight,
+      );
+      try {
+        final frame = await codec.getNextFrame();
+        final image = frame.image;
+        try {
+          final byteData = await image.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          );
+          if (byteData == null) return null;
 
-    if (byteData == null) return null;
-
-    final width = image.width;
-    final height = image.height;
-    final pixels = byteData.buffer.asUint8List();
-
-    return PixelImage(width: width, height: height, pixels: pixels);
+          final width = image.width;
+          final height = image.height;
+          final pixels = byteData.buffer.asUint8List(
+            byteData.offsetInBytes,
+            byteData.lengthInBytes,
+          );
+          return PixelImage(width: width, height: height, pixels: pixels);
+        } finally {
+          image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+    } finally {
+      descriptor.dispose();
+      buffer.dispose();
+    }
   }
 
   /// Create a sticker using ONNX-based background removal
@@ -213,9 +261,6 @@ class OnnxStickerProcessor {
     String borderColor = '#FFFFFF',
     double borderWidth = 12.0,
   }) async {
-    // Clear float buffer pool at start of each processing to prevent reuse
-    _floatBufferPool.clear();
-
     // Only initialize if not already done
     if (!_isInitialized) {
       await initialize();
@@ -252,10 +297,7 @@ class OnnxStickerProcessor {
   }
 
   /// Generate mask from image bytes
-  static Future<List<double>?> generateMask(PixelImage pixelImage) async {
-    // Clear float buffer pool at start of each processing to prevent reuse
-    _floatBufferPool.clear();
-
+  static Future<Float32List> generateMask(PixelImage pixelImage) async {
     // Only initialize if not already done
     if (!_isInitialized) {
       await initialize();
@@ -275,14 +317,11 @@ class OnnxStickerProcessor {
   /// Apply sticker effect using existing mask
   static Future<Uint8List?> applyStickerEffect(
     PixelImage pixelImage,
-    List<double> mask, {
+    Float32List mask, {
     bool addBorder = true,
     String borderColor = '#FFFFFF',
     double borderWidth = 12.0,
   }) async {
-    // Clear float buffer pool at start of each processing to prevent reuse
-    _floatBufferPool.clear();
-
     // Only initialize if not already done
     if (!_isInitialized) {
       await initialize();
@@ -306,32 +345,32 @@ class OnnxStickerProcessor {
     }
   }
 
-  static Future<List<double>> _getMaskFromPixels(
+  static Future<Float32List> _getMaskFromPixels(
     Uint8List pixels,
     int width,
     int height,
   ) async {
     // Generate unique cache key for this specific image
     final cacheKey = _ProcessingCache._generateKey(pixels, width, height);
-    List<double>? mask = _ProcessingCache.getMask(cacheKey);
+    final cachedMask = _ProcessingCache.getMask(cacheKey);
 
-    if (mask != null) {
+    if (cachedMask != null) {
       if (kDebugMode) {
         dev.log(
           'Using cached mask for key: $cacheKey',
           name: "FlutterStickerMaker",
         );
       }
-      return mask;
+      return cachedMask;
     } else {
-      mask = await _runOnnxInference(pixels, width, height);
+      final mask = await _runOnnxInference(pixels, width, height);
       _ProcessingCache.putMask(cacheKey, mask);
       return mask;
     }
   }
 
   /// Run ONNX model inference for background segmentation
-  static Future<List<double>> _runOnnxInference(
+  static Future<Float32List> _runOnnxInference(
     Uint8List pixels,
     int width,
     int height,
@@ -353,19 +392,17 @@ class OnnxStickerProcessor {
       final inputs = {'input.1': inputTensor};
       final mapOutputs = await session.run(inputs);
 
-      final outputs = mapOutputs.values.toList();
+      try {
+        final outputs = mapOutputs.values.toList();
 
-      // Extract mask from output
-      final mask = await _postprocessOnnxOutputOptimized(
-        outputs,
-        width,
-        height,
-      );
-
-      // Clean up tensors
-      inputTensor.dispose();
-
-      return mask;
+        // Extract mask from output
+        return await _postprocessOnnxOutputOptimized(outputs, width, height);
+      } finally {
+        inputTensor.dispose();
+        for (final output in mapOutputs.values) {
+          await output.dispose();
+        }
+      }
     } catch (e) {
       if (kDebugMode) {
         dev.log('ONNX inference failed: $e', name: "FlutterStickerMaker");
@@ -493,7 +530,7 @@ class OnnxStickerProcessor {
     return floats;
   }
 
-  static Future<List<double>> _postprocessOnnxOutputOptimized(
+  static Future<Float32List> _postprocessOnnxOutputOptimized(
     List<OrtValue> outputs,
     int targetWidth,
     int targetHeight,
@@ -504,65 +541,101 @@ class OnnxStickerProcessor {
 
     final outputTensor = await outputs.last.asList();
 
-    // More efficient data extraction
-    final flatMask = <double>[];
-    _extractMaskDataOptimized(outputTensor, flatMask);
+    final flatMask = _extractMaskDataOptimized(outputTensor);
+    final modelOutputHeight = _extractMaskRows(
+      outputTensor,
+      fallbackLength: flatMask.length,
+    );
+    final modelOutputWidth = flatMask.length ~/ modelOutputHeight;
 
-    final modelOutputSize = math.sqrt(flatMask.length).round();
-
-    // Use optimized resize with pre-allocated buffer
+    // Use optimized resize with pre-computed lookup tables
     return _resizeMaskBilinearOptimized(
       flatMask,
-      modelOutputSize,
-      modelOutputSize,
+      modelOutputWidth,
+      modelOutputHeight,
       targetWidth,
       targetHeight,
     );
   }
 
-  /// Optimized mask data extraction
-  static void _extractMaskDataOptimized(
-    dynamic outputTensor,
-    List<double> flatMask,
-  ) {
+  static dynamic _extractMaskTensor(dynamic outputTensor) {
     if (outputTensor is List && outputTensor.isNotEmpty) {
-      dynamic maskData;
       if (outputTensor[0] is List && outputTensor[0][0] is List) {
-        maskData = outputTensor[0][0];
+        return outputTensor[0][0];
       } else if (outputTensor[0] is List) {
-        maskData = outputTensor[0];
-      } else {
-        throw Exception('Unexpected output tensor format');
+        return outputTensor[0];
       }
-
-      // Direct conversion without nested loops where possible
-      for (var row in maskData) {
-        if (row is List) {
-          flatMask.addAll(row.map<double>((e) => e.toDouble()));
-        } else {
-          flatMask.add(row.toDouble());
-        }
-      }
-    } else {
-      throw Exception('Invalid output tensor structure');
+      throw Exception('Unexpected output tensor format');
     }
+    throw Exception('Invalid output tensor structure');
   }
 
-  /// Optimized bilinear resize with pre-allocated memory
-  static List<double> _resizeMaskBilinearOptimized(
-    List<double> mask,
+  static int _extractMaskRows(
+    dynamic outputTensor, {
+    required int fallbackLength,
+  }) {
+    final maskData = _extractMaskTensor(outputTensor);
+    if (maskData is List && maskData.isNotEmpty && maskData[0] is List) {
+      return maskData.length;
+    }
+    final side = math.sqrt(fallbackLength).round();
+    return side > 0 ? side : 1;
+  }
+
+  /// Optimized mask data extraction into a compact float buffer
+  static Float32List _extractMaskDataOptimized(dynamic outputTensor) {
+    final maskData = _extractMaskTensor(outputTensor);
+    if (maskData is! List || maskData.isEmpty) {
+      throw Exception('Invalid output tensor structure');
+    }
+
+    final first = maskData[0];
+    if (first is List) {
+      final rows = maskData.length;
+      final cols = first.length;
+      final flatMask = Float32List(rows * cols);
+      int index = 0;
+      for (final row in maskData) {
+        final rowList = row as List;
+        for (int x = 0; x < cols; x++) {
+          flatMask[index++] = (rowList[x] as num).toDouble();
+        }
+      }
+      return flatMask;
+    }
+
+    final flatMask = Float32List(maskData.length);
+    for (int i = 0; i < maskData.length; i++) {
+      flatMask[i] = (maskData[i] as num).toDouble();
+    }
+    return flatMask;
+  }
+
+  /// Optimized bilinear resize with pre-computed x lookup tables
+  static Float32List _resizeMaskBilinearOptimized(
+    Float32List mask,
     int sourceWidth,
     int sourceHeight,
     int targetWidth,
     int targetHeight,
   ) {
-    final resized = Float64List(
-      targetWidth * targetHeight,
-    ); // Use typed list for better performance
+    final resized = Float32List(targetWidth * targetHeight);
 
     // Pre-compute scaling factors
     final scaleX = sourceWidth / targetWidth;
     final scaleY = sourceHeight / targetHeight;
+
+    final x1s = Int32List(targetWidth);
+    final x2s = Int32List(targetWidth);
+    final wxs = Float64List(targetWidth);
+    for (int x = 0; x < targetWidth; x++) {
+      final srcX = x * scaleX;
+      final x1 = srcX.floor();
+      final x2 = (x1 + 1).clamp(0, sourceWidth - 1);
+      x1s[x] = x1;
+      x2s[x] = x2;
+      wxs[x] = srcX - x1;
+    }
 
     for (int y = 0; y < targetHeight; y++) {
       final srcY = y * scaleY;
@@ -571,21 +644,22 @@ class OnnxStickerProcessor {
       final wy = srcY - y1;
       final wy1 = 1.0 - wy;
 
+      final row1 = y1 * sourceWidth;
+      final row2 = y2 * sourceWidth;
+      final outRow = y * targetWidth;
+
       for (int x = 0; x < targetWidth; x++) {
-        final srcX = x * scaleX;
-        final x1 = srcX.floor();
-        final x2 = (x1 + 1).clamp(0, sourceWidth - 1);
-        final wx = srcX - x1;
+        final x1 = x1s[x];
+        final x2 = x2s[x];
+        final wx = wxs[x];
         final wx1 = 1.0 - wx;
 
-        // Get values from source mask with direct indexing
-        final q11 = mask[y1 * sourceWidth + x1];
-        final q21 = mask[y1 * sourceWidth + x2];
-        final q12 = mask[y2 * sourceWidth + x1];
-        final q22 = mask[y2 * sourceWidth + x2];
+        final q11 = mask[row1 + x1];
+        final q21 = mask[row1 + x2];
+        final q12 = mask[row2 + x1];
+        final q22 = mask[row2 + x2];
 
-        // Optimized bilinear interpolation
-        resized[y * targetWidth + x] =
+        resized[outRow + x] =
             q11 * wx1 * wy1 + q21 * wx * wy1 + q12 * wx1 * wy + q22 * wx * wy;
       }
     }
@@ -593,10 +667,10 @@ class OnnxStickerProcessor {
     return resized;
   }
 
-  /// Safe async sticker effects application with yield points
+  /// Applies the sticker mask and border to the decoded pixels.
   static Future<Uint8List> _applyStickerEffectsAsync(
     Uint8List pixels,
-    List<double> mask,
+    Float32List mask,
     int width,
     int height, {
     required bool addBorder,
@@ -609,70 +683,49 @@ class OnnxStickerProcessor {
     final borderWidthInt = borderWidth.round();
 
     try {
-      // Apply smoothing to the mask for better edges
-      final smoothedMask = await _smoothMaskAsync(mask, width, height, 3);
-
-      // Create expanded mask for border if needed
-      List<double>? expandedMask;
-      if (addBorder && borderWidthInt > 0) {
-        expandedMask = await _expandMaskAsync(
-          smoothedMask,
-          width,
-          height,
-          borderWidthInt,
-        );
-      }
-
       // Copy pixels to result buffer first
       result.setAll(0, pixels);
 
-      // Try native implementation first
+      // Try the fused native pipeline first: smoothing, border distance
+      // transform and compositing in a single FFI call.
+      var usedNative = false;
       if (NativeMaskProcessor.isAvailable) {
-        final nativeResult = NativeMaskProcessor.applyStickerMask(
+        final nativeResult = NativeMaskProcessor.processSticker(
           result,
-          smoothedMask,
+          mask,
           width,
           height,
           addBorder,
           borderColorRgb,
           borderWidthInt,
-          expandedMask,
+          _smoothKernelSize,
         );
 
         if (nativeResult == MaskProcessorResult.success) {
-          if (kDebugMode) {
-            dev.log('Used native mask processing', name: "FlutterStickerMaker");
-          }
-        } else {
-          // Fall back to Dart implementation
+          usedNative = true;
           if (kDebugMode) {
             dev.log(
-              'Native mask processing failed, using Dart fallback',
+              'Used native sticker processing',
               name: "FlutterStickerMaker",
             );
           }
-          await _applyStickerEffectsDart(
-            result,
-            pixels,
-            smoothedMask,
-            expandedMask,
-            width,
-            height,
-            addBorder,
-            borderColorRgb,
+        } else if (kDebugMode) {
+          dev.log(
+            'Native sticker processing failed, using Dart fallback',
+            name: "FlutterStickerMaker",
           );
         }
-      } else {
-        // Use Dart implementation
+      }
+
+      if (!usedNative) {
         await _applyStickerEffectsDart(
           result,
-          pixels,
-          smoothedMask,
-          expandedMask,
+          mask,
           width,
           height,
           addBorder,
           borderColorRgb,
+          borderWidthInt,
         );
       }
 
@@ -685,21 +738,32 @@ class OnnxStickerProcessor {
     }
   }
 
-  /// Dart fallback implementation for sticker effects
+  /// Dart fallback implementation for sticker effects. Mirrors the native
+  /// pipeline: smooth mask, compute border coverage via a distance transform,
+  /// then composite.
   static Future<void> _applyStickerEffectsDart(
-    Uint8List result,
     Uint8List pixels,
-    List<double> smoothedMask,
-    List<double>? expandedMask,
+    Float32List mask,
     int width,
     int height,
     bool addBorder,
     List<int> borderColorRgb,
+    int borderWidthInt,
   ) async {
-    const threshold = 0.5;
-    const thresholdHigh = threshold + 0.05;
-    const thresholdLow = threshold - 0.05;
-    const thresholdRange = 0.1;
+    final smoothedMask = MaskOps.smooth(mask, width, height, _smoothKernelSize);
+    await Future.delayed(Duration.zero);
+
+    final drawBorder = addBorder && borderWidthInt > 0;
+    Float32List? coverage;
+    if (drawBorder) {
+      coverage = MaskOps.expandCoverage(
+        smoothedMask,
+        width,
+        height,
+        borderWidthInt,
+      );
+      await Future.delayed(Duration.zero);
+    }
 
     // Process in chunks to avoid blocking the main thread
     const chunkSize = 10000; // Process 10k pixels at a time
@@ -707,226 +771,21 @@ class OnnxStickerProcessor {
 
     for (int chunk = 0; chunk < totalPixels; chunk += chunkSize) {
       final endChunk = math.min(chunk + chunkSize, totalPixels);
-
-      // Process chunk
-      for (int i = chunk; i < endChunk; i++) {
-        final pixelIndex = i * 4;
-        final maskValue = smoothedMask[i];
-        final expandedMaskValue = expandedMask?[i] ?? maskValue;
-
-        if (maskValue > thresholdHigh) {
-          // Foreground pixel - direct copy
-          result[pixelIndex] = pixels[pixelIndex];
-          result[pixelIndex + 1] = pixels[pixelIndex + 1];
-          result[pixelIndex + 2] = pixels[pixelIndex + 2];
-          result[pixelIndex + 3] = 255;
-        } else if (maskValue < thresholdLow) {
-          if (addBorder && expandedMaskValue > threshold) {
-            // Border pixel
-            result[pixelIndex] = borderColorRgb[0];
-            result[pixelIndex + 1] = borderColorRgb[1];
-            result[pixelIndex + 2] = borderColorRgb[2];
-            result[pixelIndex + 3] = 255;
-          } else {
-            // Background pixel - transparent (already zeroed by pool)
-            result[pixelIndex + 3] = 0;
-          }
-        } else {
-          // Smooth transition - optimized alpha calculation
-          result[pixelIndex] = pixels[pixelIndex];
-          result[pixelIndex + 1] = pixels[pixelIndex + 1];
-          result[pixelIndex + 2] = pixels[pixelIndex + 2];
-          result[pixelIndex + 3] = ((maskValue - thresholdLow) /
-                  thresholdRange *
-                  255)
-              .round()
-              .clamp(0, 255);
-        }
-      }
+      MaskOps.compositeRange(
+        pixels,
+        smoothedMask,
+        coverage,
+        chunk,
+        endChunk,
+        addBorder: drawBorder,
+        borderColorRgb: borderColorRgb,
+      );
 
       // Yield control back to the event loop periodically
       if (chunk % (chunkSize * 5) == 0) {
         await Future.delayed(Duration.zero);
       }
     }
-  }
-
-  /// Async mask smoothing with yield points
-  static Future<List<double>> _smoothMaskAsync(
-    List<double> mask,
-    int width,
-    int height,
-    int kernelSize,
-  ) async {
-    if (kernelSize <= 1) return mask;
-
-    final smoothed = Float64List(width * height);
-
-    // Try native implementation first
-    if (NativeMaskProcessor.isAvailable) {
-      final nativeResult = NativeMaskProcessor.smoothMask(
-        mask,
-        smoothed,
-        width,
-        height,
-        kernelSize,
-      );
-
-      if (nativeResult == MaskProcessorResult.success) {
-        if (kDebugMode) {
-          dev.log('Used native mask smoothing', name: "FlutterStickerMaker");
-        }
-        return smoothed;
-      } else {
-        if (kDebugMode) {
-          dev.log(
-            'Native mask smoothing failed, using Dart fallback',
-            name: "FlutterStickerMaker",
-          );
-        }
-      }
-    }
-
-    // Dart fallback implementation
-    return await _smoothMaskDart(mask, width, height, kernelSize);
-  }
-
-  /// Dart fallback implementation for mask smoothing
-  static Future<List<double>> _smoothMaskDart(
-    List<double> mask,
-    int width,
-    int height,
-    int kernelSize,
-  ) async {
-    // Use separable blur for O(n) instead of O(n²) complexity
-    final temp = Float64List(width * height);
-    final smoothed = Float64List(width * height);
-    final halfKernel = kernelSize ~/ 2;
-
-    // Horizontal pass with yield points
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        double sum = 0.0;
-        int count = 0;
-
-        for (int kx = -halfKernel; kx <= halfKernel; kx++) {
-          final nx = x + kx;
-          if (nx >= 0 && nx < width) {
-            sum += mask[y * width + nx];
-            count++;
-          }
-        }
-        temp[y * width + x] = sum / count;
-      }
-
-      // Yield every 50 rows
-      if (y % 50 == 0) {
-        await Future.delayed(Duration.zero);
-      }
-    }
-
-    // Vertical pass with yield points
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        double sum = 0.0;
-        int count = 0;
-
-        for (int ky = -halfKernel; ky <= halfKernel; ky++) {
-          final ny = y + ky;
-          if (ny >= 0 && ny < height) {
-            sum += temp[ny * width + x];
-            count++;
-          }
-        }
-        smoothed[y * width + x] = sum / count;
-      }
-
-      // Yield every 50 rows
-      if (y % 50 == 0) {
-        await Future.delayed(Duration.zero);
-      }
-    }
-
-    return smoothed;
-  }
-
-  /// Async mask expansion with yield points
-  static Future<List<double>> _expandMaskAsync(
-    List<double> mask,
-    int width,
-    int height,
-    int borderWidth,
-  ) async {
-    final expanded = Float64List(width * height);
-
-    // Try native implementation first
-    if (NativeMaskProcessor.isAvailable) {
-      final nativeResult = NativeMaskProcessor.expandMask(
-        mask,
-        expanded,
-        width,
-        height,
-        borderWidth,
-      );
-
-      if (nativeResult == MaskProcessorResult.success) {
-        if (kDebugMode) {
-          dev.log('Used native mask expansion', name: "FlutterStickerMaker");
-        }
-        return expanded;
-      } else {
-        if (kDebugMode) {
-          dev.log(
-            'Native mask expansion failed, using Dart fallback',
-            name: "FlutterStickerMaker",
-          );
-        }
-      }
-    }
-
-    // Dart fallback implementation
-    return await _expandMaskDart(mask, width, height, borderWidth);
-  }
-
-  /// Dart fallback implementation for mask expansion
-  static Future<List<double>> _expandMaskDart(
-    List<double> mask,
-    int width,
-    int height,
-    int borderWidth,
-  ) async {
-    final expanded = Float64List(width * height);
-    final borderWidthSq = borderWidth * borderWidth;
-
-    // Use a more efficient flood-fill approach with yield points
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        if (mask[y * width + x] > 0.5) {
-          final startY = math.max(0, y - borderWidth);
-          final endY = math.min(height - 1, y + borderWidth);
-          final startX = math.max(0, x - borderWidth);
-          final endX = math.min(width - 1, x + borderWidth);
-
-          for (int ny = startY; ny <= endY; ny++) {
-            for (int nx = startX; nx <= endX; nx++) {
-              final dx = nx - x;
-              final dy = ny - y;
-              final distanceSq = dx * dx + dy * dy;
-              if (distanceSq <= borderWidthSq) {
-                expanded[ny * width + nx] = 1.0;
-              }
-            }
-          }
-        }
-      }
-
-      // Yield every 20 rows to prevent blocking
-      if (y % 20 == 0) {
-        await Future.delayed(Duration.zero);
-      }
-    }
-
-    return expanded;
   }
 
   /// Optimized border color parsing with caching
@@ -968,8 +827,18 @@ class OnnxStickerProcessor {
     );
 
     final image = await completer.future;
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    return byteData!.buffer.asUint8List();
+    try {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) {
+        throw Exception('Failed to encode sticker PNG');
+      }
+      return byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+    } finally {
+      image.dispose();
+    }
   }
 
   /// Clean up resources
@@ -983,8 +852,8 @@ class OnnxStickerProcessor {
       // Clear caches and memory pools
       _ProcessingCache.clear();
       _MemoryPool.clear();
-      _floatBufferPool.clear();
       _colorCache.clear();
+      NativeMaskProcessor.dispose();
     } catch (e) {
       // Log error but don't throw to prevent app crashes during disposal
       if (kDebugMode) {

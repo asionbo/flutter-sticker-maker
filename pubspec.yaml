@@ -1,12 +1,12 @@
 name: flutter_sticker_maker
 description: Flutter plugin to create stickers from images using iOS Vision/CoreImage and ONNX (below iOS 17.0 and Android).
-version: 0.2.2
+version: 0.2.4-beta.2
 repository: https://github.com/asionbo/flutter-sticker-maker
 # publish_to: https://pub.dartlang.org
 
 environment:
   sdk: "^3.7.0"
-  flutter: ">=3.24.0"
+  flutter: ">=3.44.0"
 
 flutter:
   assets:
@@ -21,10 +21,10 @@ flutter:
 dependencies:
   flutter:
     sdk: flutter
-  flutter_onnxruntime: ^1.5.2
-  ffi: ^2.1.0
+  flutter_onnxruntime: ^1.10.0
+  ffi: ^2.2.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  ffigen: ^11.0.0
+  ffigen: ^21.0.0

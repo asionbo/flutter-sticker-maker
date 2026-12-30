@@ -50,3 +50,11 @@ android/.cxx/
 # Misc
 *.log
 /scripts/*.py
+
+.build/
+.swiftpm/
+
+jniLibs/
+
+# Agent guidance
+CLAUDE.md
