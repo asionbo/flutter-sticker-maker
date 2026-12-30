@@ -1,3 +1,13 @@
+## 0.2.5
+
+This release includes all beta changes since 0.2.2.
+
+- Added iOS SwiftPM support.
+- Updated Android Gradle/Kotlin tooling and removed obsolete native libraries.
+- Updated `flutter_onnxruntime` to 1.10.0 for reliable iOS/macOS SwiftPM builds.
+- Optimized native mask processing with exact Euclidean borders, fused processing, reusable buffers and premultiplied alpha compositing.
+- Added matching pure-Dart mask operations and fixed native allocation, cache and resource-management issues.
+
 ## 0.2.4-beta.2
 
 - Reworked border generation around an exact Euclidean distance transform: border expansion is now O(pixels) regardless of `borderWidth` and produces a circular, anti-aliased border on every platform.
