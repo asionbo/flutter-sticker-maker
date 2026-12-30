@@ -38,11 +38,18 @@ internal enum StickerMakerError: Error, LocalizedError {
   }
 }
 
+// MARK: - Shared rendering resources
+private enum SharedRendering {
+  /// One CIContext shared by mask generation, preprocessing and rendering so
+  /// the plugin does not allocate separate GPU contexts per component.
+  static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+}
+
 // MARK: - Main Plugin Class
 public class FlutterStickerMakerPlugin: NSObject, FlutterPlugin {
   private let logger = OSLog(
     subsystem: Bundle.main.bundleIdentifier ?? "StickerMaker", category: "Plugin")
-  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+  private let ciContext = SharedRendering.ciContext
   private let imageProcessor = ImageProcessor()
   private let borderRenderer = BorderRenderer()
 
@@ -479,7 +486,7 @@ internal struct StickerParameters {
 
 // MARK: - Image Processor
 private class ImageProcessor {
-  private let context = CIContext(options: [.useSoftwareRenderer: false, .priorityRequestLow: true])
+  private let context = SharedRendering.ciContext
   
   func preprocess(_ image: UIImage) throws -> UIImage {
     guard let cgImage = image.cgImage else {
@@ -514,8 +521,8 @@ private class ImageProcessor {
 // MARK: - Mask Generator
 @available(iOS 17.0, *)
 private class MaskGenerator {
-  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-  
+  private let ciContext = SharedRendering.ciContext
+
   func generateMask(for image: UIImage) throws -> CIImage {
     guard let inputCIImage = CIImage(image: image) else {
       throw StickerMakerError.invalidImageData
@@ -530,7 +537,9 @@ private class MaskGenerator {
 
     let request = VNGenerateForegroundInstanceMaskRequest()
     request.revision = VNGenerateForegroundInstanceMaskRequestRevision1
-    request.preferBackgroundProcessing = true
+    // Sticker creation is user-initiated and on the critical path, so let
+    // Vision use foreground-processing resources rather than deprioritizing it.
+    request.preferBackgroundProcessing = false
 
     try handler.perform([request])
 

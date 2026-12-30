@@ -123,12 +123,6 @@ class FlutterStickerMaker {
         }
 
         final mask = await OnnxStickerProcessor.generateMask(pixelImage);
-        if (mask == null) {
-          throw StickerException(
-            'Failed to generate mask for the image',
-            errorCode: 'MASK_GENERATION_FAILED',
-          );
-        }
 
         final process =
             () => OnnxStickerProcessor.applyStickerEffect(
